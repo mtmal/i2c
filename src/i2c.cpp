@@ -20,37 +20,16 @@
 // SOFTWARE.
 ////////////////////////////////////////////////////////////////////////////////
 
-#include <cerrno>
 #include <cstring>
 #include <fcntl.h>
-#include <linux/i2c.h>
 #include <linux/i2c-dev.h>
 #include <sys/ioctl.h>
 #include <syslog.h>
 #include <unistd.h>
 #include "i2c.h"
 
-namespace
-{
-/**
- * Runs an I2C_RDWR transaction, retrying if interrupted by a signal.
- *  @return true if all messages were transferred.
- */
-bool transfer(const int fd, struct i2c_msg* msgs, const uint32_t count)
-{
-    struct i2c_rdwr_ioctl_data data;
-    data.msgs = msgs;
-    data.nmsgs = count;
-    int ret;
-    do
-    {
-        ret = ioctl(fd, I2C_RDWR, &data);
-    } while (ret < 0 && errno == EINTR);
-    return ret == static_cast<int>(count);
-}
-} /* end of anonymous namespace */
 
-I2C::I2C(): mSerial(-1)
+I2C::I2C(): mSerial(-1), mCurrentDevice(0)
 {
 }
 
@@ -63,7 +42,7 @@ bool I2C::openSerialPort(const char* device)
 {
     // make sure the device is closed before opening a new one
     closeSerialPort();
-    mSerial = open(device, O_RDWR | O_CLOEXEC);
+    mSerial = open(device, O_RDWR);
     return mSerial >= 0;
 }
 
@@ -73,14 +52,15 @@ void I2C::closeSerialPort()
     {
         close(mSerial);
         mSerial = -1;
+        mCurrentDevice = 0;
     }
 }
 
 uint8_t I2C::readByte(const uint8_t deviceAddr, const uint8_t regAddr) const
 {
-    uint8_t value = 0;
-    static_cast<void>(readByte(deviceAddr, regAddr, value));
-    return value;
+    uint8_t u8Ret = 0;
+    static_cast<void>(readNBytes(deviceAddr, regAddr, 1, &u8Ret));
+    return u8Ret;
 }
 
 bool I2C::readByte(const uint8_t deviceAddr, const uint8_t regAddr, uint8_t& value) const
@@ -90,22 +70,22 @@ bool I2C::readByte(const uint8_t deviceAddr, const uint8_t regAddr, uint8_t& val
 
 bool I2C::readNBytes(const uint8_t deviceAddr, const uint8_t regAddr, const uint8_t length, uint8_t data[]) const
 {
-    uint8_t reg = regAddr;
-    struct i2c_msg msgs[2];
-    msgs[0].addr  = deviceAddr;
-    msgs[0].flags = 0;
-    msgs[0].len   = 1;
-    msgs[0].buf   = &reg;
-    msgs[1].addr  = deviceAddr;
-    msgs[1].flags = I2C_M_RD;
-    msgs[1].len   = length;
-    msgs[1].buf   = data;
-
-    if (mSerial >= 0 && transfer(mSerial, msgs, 2))
+    if (connectToDevice(deviceAddr))
     {
-        return true;
+        if (1 == write(mSerial, &regAddr, 1))
+        {
+            if (length == read(mSerial, data, length))
+            {
+                return true;
+            }
+            syslog(LOG_ERR, "Failed to read data from device %02x, address: %02x.", deviceAddr, regAddr);
+        }
+        else
+        {
+            syslog(LOG_ERR, "Failed to write request to device: %02x, address: %02x in order to obtain data.", deviceAddr, regAddr);
+        }
     }
-    syslog(LOG_ERR, "Failed to read %d bytes from device %02x, address: %02x: %s", length, deviceAddr, regAddr, strerror(errno));
+    // Zero on every failure path, so callers never see stale data from a previous read.
     memset(data, 0, length * sizeof(uint8_t));
     return false;
 }
@@ -113,21 +93,43 @@ bool I2C::readNBytes(const uint8_t deviceAddr, const uint8_t regAddr, const uint
 bool I2C::writeByte(const uint8_t deviceAddr, const uint8_t regAddr, const uint8_t value) const
 {
     uint8_t buf[2] = {regAddr, value};
-    return writeData(deviceAddr, 2, buf);
+    if (connectToDevice(deviceAddr))
+    {
+        if (2 == write(mSerial, buf, 2))
+        {
+            return true;
+        }
+        syslog(LOG_ERR, "Failed to write %02x to device: %02x, address: %02x.", value, deviceAddr, regAddr);
+    }
+    return false;
 }
 
 bool I2C::writeData(const uint8_t deviceAddr, const uint8_t length, const uint8_t data[]) const
 {
-    struct i2c_msg msg;
-    msg.addr  = deviceAddr;
-    msg.flags = 0;
-    msg.len   = length;
-    msg.buf   = const_cast<uint8_t*>(data);
-
-    if (mSerial >= 0 && transfer(mSerial, &msg, 1))
+    if (connectToDevice(deviceAddr))
     {
-        return true;
+        if (length == write(mSerial, data, length))
+        {
+            return true;
+        }
+        syslog(LOG_ERR, "Failed to write %d bytes to device: %02x, address: %02x.", length, deviceAddr, data[0]);
     }
-    syslog(LOG_ERR, "Failed to write %d bytes to device: %02x, address: %02x: %s", length, deviceAddr, length > 0 ? data[0] : 0, strerror(errno));
     return false;
+}
+
+bool I2C::connectToDevice(const uint8_t deviceAddr) const
+{
+    if (deviceAddr != mCurrentDevice)
+    {
+        if (ioctl(mSerial, I2C_SLAVE, deviceAddr) >= 0)
+        {
+            mCurrentDevice = deviceAddr;
+        }
+        else
+        {
+            syslog(LOG_ERR, "Failed to connect to device: %02x.", deviceAddr);
+            return false;
+        }
+    }
+    return true;
 }

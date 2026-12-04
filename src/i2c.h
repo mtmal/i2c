@@ -24,15 +24,6 @@
 
 #include <cstdint>
 
-/**
- * Thin wrapper around a Linux I2C bus device (/dev/i2c-N).
- *
- * Every transfer is a single ioctl(I2C_RDWR) call that carries the slave address
- * itself. Register reads use a repeated start (write register, read data) in one
- * kernel transaction. Because no per-file-descriptor slave address is cached, one
- * instance can be shared by several threads talking to different devices: the
- * kernel serialises whole transactions on the bus adapter.
- */
 class I2C
 {
 public:
@@ -44,10 +35,7 @@ public:
     /**
      * Destructor closes serial port.
      */
-    ~I2C();
-
-    I2C(const I2C&) = delete;
-    I2C& operator=(const I2C&) = delete;
+    virtual ~I2C();
 
     /**
      * Opens serial port.
@@ -57,17 +45,17 @@ public:
     bool openSerialPort(const char* device);
 
     /**
-     * Closes serial port.
-     */
-    void closeSerialPort();
-
-    /**
      *  @return true if the serial port is open.
      */
     inline bool isOpen() const
     {
         return mSerial >= 0;
     }
+
+    /**
+     * Closes serial port.
+     */
+    void closeSerialPort();
 
     /**
      * Reads a byte from the device.
@@ -116,6 +104,13 @@ public:
     bool writeData(const uint8_t deviceAddr, const uint8_t length, const uint8_t data[]) const;
 
 private:
+    /**
+     * Connects to the device under address @p deviceAddr.
+     */
+    bool connectToDevice(const uint8_t deviceAddr) const;
+
     /** Serial port identified. */
     int mSerial;
+    /** The address of currently connected device. */
+    mutable uint8_t mCurrentDevice;
 };
